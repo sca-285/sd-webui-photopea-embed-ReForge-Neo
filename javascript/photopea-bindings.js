@@ -1,37 +1,140 @@
 /* Setup and navigation */
+// Works with Gradio 3.41 (A1111 / old Forge), Gradio 4.40 (Forge Neo) and Gradio 6 (reForge, Neo's
+// gradio6 branch). Gradio 6 mounts tabs and accordions lazily the first time they are opened and
+// moved tab buttons from `.tab-nav > button` to `.tab-wrapper > [role=tablist] > button`, so nothing
+// here assumes that an element exists before its tab was opened: we wait for it instead.
 var photopeaWindow = null;
 var photopeaIframe = null;
+var photopeaIframeReady = false;
+var photopeaReadyWaiters = [];
 
-// Called by the iframe set up on photopea-tab.py.
+const PHOTOPEA_IFRAME_ID = "webui-photopea-iframe";
+const PHOTOPEA_TAB_ID = "photopea_embed";
+
+// Called by the iframe set up on photopea_tab.py, and by the fallback watcher below. Also called
+// again when Gradio remounts the tab and the iframe reloads.
 function onPhotopeaLoaded(iframe) {
     console.log("Photopea iFrame loaded");
     photopeaWindow = iframe.contentWindow;
     photopeaIframe = iframe;
+    photopeaIframeReady = true;
+    applyPhotopeaIframeHeight();
 
-    // Standard buttons
-    createSendToPhotopeaButton("image_buttons_img2img", window.img2img_gallery);
-    createSendToPhotopeaButton("image_buttons_extras", window.extras_gallery);
+    const waiters = photopeaReadyWaiters;
+    photopeaReadyWaiters = [];
+    // Give Photopea a moment to register its message handler after the load event.
+    setTimeout(() => waiters.forEach(resolve => resolve()), 300);
 
-    // Special handling for txt2img (better for reForge)
-    setTimeout(() => {
-        const txt2imgGallery = gradioApp().querySelector("#txt2img_gallery");
-        if (txt2imgGallery) {
-            createSendToPhotopeaButtonForTxt2img(txt2imgGallery);
-        }
-    }, 800); // slightly longer delay for reForge
+    ensurePhotopeaGalleryButtons();
 }
 
-// Creates a button in one of the WebUI galleries that will get the currently selected image in the 
-// gallery.
-// `queryId`: the id for the querySelector to search for the specific gallery list of buttons.
-// `gallery`: the gallery div itself (cached by WebUI).
-function createSendToPhotopeaButton(queryId, gallery) {
-    const buttonId = `${queryId}_open_in_photopea`;
+// In case the inline `onload` attribute is stripped or fired before this script ran, watch for the
+// iframe and hook it ourselves.
+function watchPhotopeaIframe() {
+    const iframe = gradioApp().getElementById(PHOTOPEA_IFRAME_ID);
+    if (!iframe || iframe === photopeaIframe || iframe.dataset.photopeaHooked) return;
+    iframe.dataset.photopeaHooked = "1";
+    iframe.addEventListener("load", () => onPhotopeaLoaded(iframe));
+}
 
-    // Prevent creating duplicate buttons
-    if (gradioApp().getElementById(buttonId)) {
-        return;
+// Resolves once a mounted, loaded Photopea iframe is available.
+function waitForPhotopeaReady(timeoutMs = 30000) {
+    if (photopeaIframeReady && photopeaIframe && photopeaIframe.isConnected) {
+        return Promise.resolve();
     }
+    photopeaIframeReady = false;
+    watchPhotopeaIframe();
+    return new Promise((resolve, reject) => {
+        photopeaReadyWaiters.push(resolve);
+        setTimeout(() => reject(new Error("Photopea iframe did not load in time")), timeoutMs);
+    });
+}
+
+// Polls for an element until it exists. `query` is a selector or a function returning an element.
+function waitForElement(query, timeoutMs = 8000, root = null) {
+    const find = typeof query === "function"
+        ? query
+        : () => (root || gradioApp()).querySelector(query);
+    return new Promise((resolve, reject) => {
+        const started = Date.now();
+        const poll = () => {
+            const elem = find();
+            if (elem) {
+                resolve(elem);
+            } else if (Date.now() - started > timeoutMs) {
+                reject(new Error(`[Photopea] Timed out waiting for ${query}`));
+            } else {
+                setTimeout(poll, 50);
+            }
+        };
+        poll();
+    });
+}
+
+// Tab buttons of a gr.Tabs element across Gradio versions (3.41/4.x `.tab-nav`, 5/6 `[role=tablist]`
+// and the Gradio 6 overflow menu).
+function getTabButtons(tabsElem) {
+    if (!tabsElem) return [];
+    let buttons = tabsElem.querySelectorAll(
+        ":scope > .tab-wrapper > [role=tablist] > button, " +
+        ":scope > .tab-wrapper > .overflow-menu button, " +
+        ":scope > .tab-nav > button, " +
+        ":scope > div > [role=tablist] > button");
+    if (!buttons.length) {
+        buttons = tabsElem.querySelectorAll("div.tab-nav > button, [role=tablist] > button");
+    }
+    return Array.from(buttons);
+}
+
+// Finds a tab button by its elem_id (Gradio 6 gives it `<elem_id>-button`), then by its label.
+function findTabButton(tabsElem, elemId, label) {
+    if (elemId) {
+        const byId = gradioApp().getElementById(`${elemId}-button`);
+        if (byId) return byId;
+    }
+    return getTabButtons(tabsElem).find(button => button.textContent.trim() === label) || null;
+}
+
+// Switches to the "Photopea" tab by finding and clicking on the DOM button.
+function goToPhotopeaTab() {
+    const button = findTabButton(gradioApp().querySelector("#tabs"), `tab_${PHOTOPEA_TAB_ID}`, "Photopea");
+    if (button) {
+        button.click();
+    } else if (typeof switch_to_tab === "function") {
+        switch_to_tab(PHOTOPEA_TAB_ID);
+    } else {
+        console.warn("[Photopea] Could not find the Photopea tab button");
+    }
+}
+
+// Navigates the UI to the "Inpaint Upload" tab under the img2img tab and resolves once its image
+// inputs exist (on Gradio 6 they are only mounted after the tab is opened).
+async function goToImg2ImgInpaintUpload() {
+    switch_to_img2img();
+    const img2imgTabs = await waitForElement("#mode_img2img");
+    const inpaintButton = await waitForElement(
+        () => findTabButton(img2imgTabs, "img2img_inpaint_upload_tab", "Inpaint upload"));
+    inpaintButton.click();
+    const baseInput = await waitForElement("#img_inpaint_base input[type='file']");
+    const maskInput = await waitForElement("#img_inpaint_mask input[type='file']");
+    return { baseInput, maskInput };
+}
+
+/* Gallery "Send to Photopea" buttons */
+
+const PHOTOPEA_GALLERY_TABS = ["txt2img", "img2img", "extras"];
+
+// Adds the button to each gallery whose button row is mounted. Safe to call repeatedly: Gradio 6
+// mounts the img2img and extras rows only when their tab is first opened.
+function ensurePhotopeaGalleryButtons() {
+    PHOTOPEA_GALLERY_TABS.forEach(createSendToPhotopeaButton);
+}
+
+// Creates a button in one of the WebUI galleries that will get the currently selected image.
+function createSendToPhotopeaButton(tabname) {
+    const queryId = `image_buttons_${tabname}`;
+    const buttonId = `${queryId}_open_in_photopea`;
+    if (gradioApp().getElementById(buttonId)) return;
 
     const existingButton = gradioApp().querySelector(`#${queryId} button`);
     if (!existingButton) return;
@@ -41,60 +144,49 @@ function createSendToPhotopeaButton(queryId, gallery) {
     newButton.id = buttonId;
     newButton.title = "Send to Photopea";
     newButton.textContent = "\u{1F99C}";
-    newButton.addEventListener("click", () => openImageInPhotopea(gallery));
-    existingButton.parentNode.appendChild(newButton);
-}
-
-// Creating button patch.
-function createSendToPhotopeaButtonForTxt2img(gallery) {
-    const buttonId = "image_buttons_txt2img_open_in_photopea";
-
-    if (gradioApp().getElementById(buttonId)) return;
-
-    const existingButton = gradioApp().querySelector("#image_buttons_txt2img button") 
-                        || gradioApp().querySelector("#txt2img_gallery button");
-
-    if (!existingButton) {
-        console.warn("[Photopea] Could not find base button for txt2img");
-        return;
-    }
-
-    const newButton = existingButton.cloneNode(true);
-    newButton.style.display = "flex";
-    newButton.id = buttonId;
-    newButton.title = "Send to Photopea";
-    newButton.textContent = "\u{1F99C}";
-    newButton.addEventListener("click", () => openImageInPhotopea(gallery));
-
-    existingButton.parentNode.appendChild(newButton);
-}
-
-// Switches to the "Photopea" tab by finding and clicking on the DOM button.
-function goToPhotopeaTab() {
-    // Find Photopea tab button, as we don't know which order it might appear in.
-    const allButtons = gradioApp().querySelector('#tabs').querySelectorAll('button');
-    // The space after the name seems to be added automatically for some reason, so this is likely
-    // flaky across versions. We can't use "contains" because there's also "Send to Photopea"
-    // buttons.
-    photopeaTabButton = Array.from(allButtons).find(button => button.textContent === 'Photopea ');
-    photopeaTabButton.click();
-}
-
-// Navigates the UI to the "Inpaint Upload" tab under the img2img tab.
-// Gradio will destroy and recreate parts of the UI when swapping tabs, so we wait for the page to
-// be refreshed before trying to find the relevant bits.
-function goToImg2ImgInpaintUpload(onFinished) {
-    // Start by swapping to the img2img tab.
-    switch_to_img2img();
-    const img2imgdiv = gradioApp().getElementById("mode_img2img");
-
-    waitForWebUiUpdate(img2imgdiv).then(() => {
-        const allButtons = img2imgdiv.querySelectorAll("div.tab-nav > button");
-        const inpaintButton =
-            Array.from(allButtons).find(button => button.textContent === 'Inpaint upload ');
-        inpaintButton.click();
-        onFinished();
+    newButton.removeAttribute("disabled");
+    newButton.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openImageInPhotopea(gradioApp().querySelector(`#${tabname}_gallery`));
     });
+    existingButton.parentNode.appendChild(newButton);
+}
+
+// iFrame height slider: resizes the embed without a round trip to the server.
+function applyPhotopeaIframeHeight() {
+    const iframe = gradioApp().getElementById(PHOTOPEA_IFRAME_ID);
+    const slider = gradioApp().querySelector("#photopeaIframeSlider input[type=number], #photopeaIframeSlider input[type=range]");
+    if (iframe && slider && slider.value) iframe.style.height = `${slider.value}px`;
+}
+
+function hookPhotopeaIframeSlider() {
+    gradioApp().querySelectorAll("#photopeaIframeSlider input").forEach(input => {
+        if (input.dataset.photopeaHooked) return;
+        input.dataset.photopeaHooked = "1";
+        input.addEventListener("input", applyPhotopeaIframeHeight);
+        input.addEventListener("change", applyPhotopeaIframeHeight);
+    });
+}
+
+function photopeaOnUiUpdate() {
+    watchPhotopeaIframe();
+    ensurePhotopeaGalleryButtons();
+    hookPhotopeaIframeSlider();
+}
+
+if (typeof onElementMounted === "function") {
+    // reForge (Gradio 6): fires once per element when lazily mounted tabs appear.
+    onElementMounted(`#${PHOTOPEA_IFRAME_ID}`, watchPhotopeaIframe);
+    onElementMounted("#photopeaIframeSlider input", hookPhotopeaIframeSlider);
+    PHOTOPEA_GALLERY_TABS.forEach(tabname =>
+        onElementMounted(`#image_buttons_${tabname} button`, () => createSendToPhotopeaButton(tabname)));
+}
+if (typeof onUiLoaded === "function") onUiLoaded(photopeaOnUiUpdate);
+if (typeof onAfterUiUpdate === "function") {
+    onAfterUiUpdate(photopeaOnUiUpdate);
+} else if (typeof onUiUpdate === "function") {
+    onUiUpdate(photopeaOnUiUpdate);
 }
 
 /* Image transfer functions */
@@ -106,84 +198,83 @@ function activeLayerOnly() {
         .querySelector("input[type=checkbox]").checked;
 }
 
+// Finds the image to send from a WebUI gallery: the preview if one is open, then the selected
+// thumbnail, then the first image.
+function findGalleryImage(gallery) {
+    if (!gallery) return null;
+    return gallery.querySelector(".preview img, [data-testid='detailed-image'], .media-button img")
+        || gallery.querySelector(".thumbnail-item.selected img")
+        || gallery.querySelector("img");
+}
+
 // Gets the currently selected image in a WebUI gallery and opens it in Photopea.
-function openImageInPhotopea(originGallery) {
-    let outgoingImg = null;
-
-    if (originGallery) {
-        outgoingImg = originGallery.querySelector("img");
-    }
-
-    if (!outgoingImg) {
-        const txt2imgGallery = gradioApp().querySelector("#txt2img_gallery");
-        if (txt2imgGallery) {
-            outgoingImg = txt2imgGallery.querySelector("img");
-        }
-    }
-
-    if (!outgoingImg) {
-        outgoingImg = gradioApp().querySelector("#txt2img_gallery img");
-    }
-
-    if (!outgoingImg) {
-        outgoingImg = gradioApp().querySelector("#img2img_gallery img");
-    }
+async function openImageInPhotopea(originGallery) {
+    const outgoingImg = findGalleryImage(originGallery)
+        || findGalleryImage(gradioApp().querySelector("#txt2img_gallery"))
+        || findGalleryImage(gradioApp().querySelector("#img2img_gallery"))
+        || findGalleryImage(gradioApp().querySelector("#extras_gallery"));
 
     if (!outgoingImg) {
         console.error("[Photopea] Could not find image");
-        alert("Could not find the image in txt2img. Try clicking the image first.");
+        alert("Could not find the image in the gallery. Try clicking the image first.");
+        return;
+    }
+    // Read everything we need before switching tabs, in case Gradio unmounts the gallery.
+    const imageSrc = outgoingImg.src;
+    const imageWidth = outgoingImg.naturalWidth;
+    const imageHeight = outgoingImg.naturalHeight;
+
+    goToPhotopeaTab();
+    try {
+        await waitForPhotopeaReady();
+    } catch (e) {
+        console.error("[Photopea]", e);
         return;
     }
 
-    goToPhotopeaTab();
+    const response = await postMessageToPhotopea(getPhotopeaScriptString(getActiveDocumentSize));
+    const activeDocSize = String(response[0]).split(",").map(Number);
+    const imageSizeMatches = !(imageWidth > activeDocSize[0] || imageHeight > activeDocSize[1]);
 
-    postMessageToPhotopea(getPhotopeaScriptString(getActiveDocumentSize)).then((response) => {
-        const activeDocSize = response[0].split(",");
-        const imageSizeMatches = !(outgoingImg.naturalWidth > activeDocSize[0] || 
-                                   outgoingImg.naturalHeight > activeDocSize[1]);
-
-        blobTob64(outgoingImg.src, (imageData) => {
-            postMessageToPhotopea(`app.open("${imageData}", null, ${imageSizeMatches});`, "*")
-                .then(() => {
-                    if (imageSizeMatches) {
-                        postMessageToPhotopea(`app.activeDocument.activeLayer.rasterize();`, "*");
-                    } else {
-                        postMessageToPhotopea(`alert("New document created because image is bigger");`, "*");
-                    }
-                });
-        });
+    blobTob64(imageSrc, (imageData) => {
+        postMessageToPhotopea(`app.open("${imageData}", null, ${imageSizeMatches});`)
+            .then(() => {
+                if (imageSizeMatches) {
+                    postMessageToPhotopea(`app.activeDocument.activeLayer.rasterize();`);
+                } else {
+                    postMessageToPhotopea(`alert("New document created because image is bigger");`);
+                }
+            });
     });
 }
 
-// Requests the image from Photopea, converts the array result into a base64 png, then a blob, then
-// actually send it to the WebUI.
-function getAndSendImageToWebUITab(webUiTab, sendToControlnet, imageWidgetIndex) {
+// Asks Photopea for the current image (flattened, or only the active layer) as a PNG blob.
+async function getImageBlobFromPhotopea() {
     // Photopea only allows exporting the whole image, so in case "Active layer only" is selected in
     // the UI, instead of just requesting the image to be saved, we also make all non-selected
     // layers invisible.
     const saveMessage = activeLayerOnly()
         ? getPhotopeaScriptString(exportSelectedLayerOnly)
         : 'app.activeDocument.saveToOE("png");';
+    const resultArray = await postMessageToPhotopea(saveMessage);
+    // The first index of the payload is an ArrayBuffer of the image.
+    return b64toBlob(base64ArrayBuffer(resultArray[0]), "image/png");
+}
 
-    postMessageToPhotopea(saveMessage)
-        .then((resultArray) => {
-            // The first index of the payload is an ArrayBuffer of the image. We convert that to
-            // base64 string, then to blob, so it can be sent to a specific image widget in WebUI.
-            // There's likely a direct ArrayBuffer -> Blob conversion, but we're already using b64
-            // as an intermediate format.
-            const base64Png = base64ArrayBuffer(resultArray[0]);
-            sendImageToWebUi(
-                webUiTab,
-                sendToControlnet,
-                imageWidgetIndex,
-                b64toBlob(base64Png, "image/png"));
-        });
+// Requests the image from Photopea, then sends it to the WebUI.
+async function getAndSendImageToWebUITab(webUiTab, sendToControlnet, imageWidgetIndex) {
+    try {
+        const blob = await getImageBlobFromPhotopea();
+        await sendImageToWebUi(webUiTab, sendToControlnet, parseInt(imageWidgetIndex, 10) || 0, blob);
+    } catch (e) {
+        console.error("[Photopea] Could not send the image to the WebUI:", e);
+    }
 }
 
 // Send image to a specific image widget in a Web UI tab. This basically navigates the DOM graph via
 // queries, and magically presses buttons. You web developers sure work some dark magic.
-function sendImageToWebUi(webUiTab, sendToControlNet, controlnetModelIndex, blob) {
-    const file = new File([blob], "photopea_output.png")
+async function sendImageToWebUi(webUiTab, sendToControlNet, controlnetModelIndex, blob) {
+    const file = new File([blob], "photopea_output.png", { type: "image/png" });
 
     switch (webUiTab) {
         case "txt2img":
@@ -198,92 +289,113 @@ function sendImageToWebUi(webUiTab, sendToControlNet, controlnetModelIndex, blob
     }
 
     if (sendToControlNet) {
-        // First, select the ControlNet accordion div.
-        const tabId = webUiTab === "txt2img"
-            ? "#txt2img_script_container"
-            : "#img2img_script_container";
-        const controlNetDiv = gradioApp().querySelector(tabId).querySelector("#controlnet");
-        // Check if the ControlNet accordion is open by finding the image editing iFrames.
-        setImageOnControlNetInput(controlNetDiv, controlnetModelIndex, file);
-    } else {
-        // For regular tabs, it's less involved - we can simply set the image on input directly.
-        const imageInput = gradioApp().getElementById(`mode_${webUiTab}`).querySelector("input[type='file']");
-        setImageOnInput(imageInput, file);
+        await setImageOnControlNetInput(webUiTab, controlnetModelIndex, file);
+        return;
     }
+
+    // For regular tabs, it's less involved - we can simply set the image on input directly. The
+    // tab may only now be mounting (Gradio 6), so wait for its input.
+    const preferred = {
+        img2img: "#img2img_image input[type='file']",
+        extras: "#extras_image input[type='file']",
+    }[webUiTab];
+    const imageInput = await waitForElement(() =>
+        (preferred && gradioApp().querySelector(preferred))
+        || gradioApp().getElementById(`mode_${webUiTab}`)?.querySelector("input[type='file']")
+        || gradioApp().getElementById(`tab_${webUiTab}`)?.querySelector("input[type='file']"));
+    setImageOnInput(imageInput, file);
 }
 
 // I couldn't figure out a way to inject a mask directly on an image widget. So to have an easy way
 // of masking inpainting via selection, we send the image to "Inpaint Upload", and create a mask
 // from selection.
-function sendImageWithMaskSelectionToWebUi() {
+async function sendImageWithMaskSelectionToWebUi() {
     // Start by verifying if there actually is a selection in the document.
-    postMessageToPhotopea(getPhotopeaScriptString(selectionExists))
-        .then((response) => {
-            if (response[0] === false) {
-                // In case there isn't, do an in-photopea alert (which is less intrusive but more
-                // visible).
-                postMessageToPhotopea(`alert("No selection in active document!");`);
-            } else {
-                // Let's start by swapping to the correct tab. This is a bit more involved due to
-                // Gradio's reconstruction of disabled UI elements.
-                goToImg2ImgInpaintUpload(() => {
-                    // In case there is a selection, we'll pass a whole script payload to Photopea
-                    // to create the mask and export it.
-                    const fullMessage =
-                        getPhotopeaScriptString(createMaskFromSelection) + // 1. Create the mask
-                        getPhotopeaScriptString(exportSelectedLayerOnly) + // 2. Function that exports the image
-                        `app.activeDocument.activeLayer.remove();`;        // 3. Removes the temp mask layer
+    const response = await postMessageToPhotopea(getPhotopeaScriptString(selectionExists));
+    if (response[0] === false) {
+        // In case there isn't, do an in-photopea alert (which is less intrusive but more visible).
+        postMessageToPhotopea(`alert("No selection in active document!");`);
+        return;
+    }
 
-                    postMessageToPhotopea(fullMessage).then((resultArray) => {
-                        // Set the mask.
-                        const base64Png = base64ArrayBuffer(resultArray[0]);
-                        const maskInput = gradioApp().getElementById("img_inpaint_mask").querySelector("input");
-                        const blob = b64toBlob(base64Png, "image/png");
-                        const file = new File([blob], "photopea_output.png");
-                        setImageOnInput(maskInput, file);
+    // Get both images out of Photopea before leaving its tab: Gradio 6 may unmount the iframe.
+    const maskMessage =
+        getPhotopeaScriptString(createMaskFromSelection) + // 1. Create the mask
+        getPhotopeaScriptString(exportSelectedLayerOnly) + // 2. Function that exports the image
+        `app.activeDocument.activeLayer.remove();`;        // 3. Removes the temp mask layer
+    const maskResult = await postMessageToPhotopea(maskMessage);
+    const maskBlob = b64toBlob(base64ArrayBuffer(maskResult[0]), "image/png");
+    const imageBlob = await getImageBlobFromPhotopea();
 
-                        // Now go in and get the actual image.
-                        const saveMessage = activeLayerOnly()
-                            ? getPhotopeaScriptString(exportSelectedLayerOnly)
-                            : 'app.activeDocument.saveToOE("png");';
-
-                        postMessageToPhotopea(saveMessage)
-                            .then((resultArray) => {
-                                const base64Png = base64ArrayBuffer(resultArray[0]);
-                                const baseImgInput = gradioApp().getElementById("img_inpaint_base").querySelector("input");
-                                const blob = b64toBlob(base64Png, "image/png");
-                                const file = new File([blob], "photopea_output.png");
-                                setImageOnInput(baseImgInput, file);
-                            });
-                    });
-                });
-            }
-        });
+    try {
+        const { baseInput, maskInput } = await goToImg2ImgInpaintUpload();
+        setImageOnInput(maskInput, new File([maskBlob], "photopea_mask.png", { type: "image/png" }));
+        setImageOnInput(baseInput, new File([imageBlob], "photopea_output.png", { type: "image/png" }));
+    } catch (e) {
+        console.error("[Photopea] Could not open Inpaint upload:", e);
+    }
 }
 
-// Navigates to the correct ControlNet model tab, then sets the image.
-function setImageOnControlNetInput(controlNetDiv, controlNetModelIndex, file) {
-    if (controlNetAccordionIsCollapsed(controlNetDiv)) {
-        // The accordion is not open. Find the little icon arrow and click it (yes, if the arrow
-        // ever changes, this will break).
-        controlNetDiv.querySelector("span.icon").click();
-    }
-    waitForWebUiUpdate(controlNetDiv).then(() => {
-        // When more than one Controlnet model is enabled in the WebUI settings, there will be a
-        // series of Controlnet tabs. The one selected in the dropdown will be passed in by the
-        // `controlnetModelIndex`.
-        const tabs = controlNetDiv.querySelectorAll("div.tab-nav > button");
-        if (tabs !== null && tabs.length > 1) {
-            tabs[controlNetModelIndex].click();
-        }
+/* ControlNet */
 
-        // HACK: multiplying the index by 2 to match the proper input on the newest ControlNet extension
-        // was determined empirically and will likely break in the future (as all other DOM-based 
-        // addressing tends to)
-        imageInput = controlNetDiv.querySelectorAll("input[type='file']")[controlNetModelIndex * 2];
-        setImageOnInput(imageInput, file);
+function isAccordionOpen(accordion) {
+    const label = accordion.querySelector(":scope > .label-wrap, :scope > button.label-wrap, .label-wrap");
+    if (label) return label.classList.contains("open");
+    return !controlNetAccordionIsCollapsed(accordion);
+}
+
+function openAccordion(accordion) {
+    if (!accordion || isAccordionOpen(accordion)) return;
+    const toggle = accordion.querySelector(".label-wrap") || accordion.querySelector("span.icon");
+    if (toggle) toggle.click();
+}
+
+// Sends the image to the ControlNet unit `unitIndex` of a tab. Handles Forge / reForge / Forge Neo
+// "ControlNet Integrated" (one InputAccordion per unit with a ForgeCanvas) and the A1111
+// sd-webui-controlnet extension (one tab per unit).
+async function setImageOnControlNetInput(webUiTab, unitIndex, file) {
+    const genTab = webUiTab === "img2img" ? "img2img" : "txt2img";
+    const container = await waitForElement(() =>
+        gradioApp().querySelector(`#${genTab}_controlnet #controlnet, #${genTab}_controlnet`)
+        || gradioApp().querySelector(`#${genTab}_script_container #controlnet`));
+    const accordion = container.id === "controlnet" ? container
+        : (container.querySelector("#controlnet") || container);
+    openAccordion(accordion);
+
+    // Forge family: wait for the unit accordions, open the one we want, then use its canvas input.
+    const forgeUnits = () => accordion.querySelectorAll(".cnet-unit-enabled-accordion");
+    const forgeInputQuery = `#${genTab}_controlnet_ControlNet-${unitIndex}_input_image input[type='file']`;
+    // A1111 extension: units are tabs.
+    const a1111Tabs = () => getTabButtons(accordion.querySelector(".tabs, .gradio-tabs") || accordion);
+
+    await waitForElement(() => forgeUnits().length || accordion.querySelector("input[type='file']"), 8000)
+        .catch(() => null);
+
+    let imageInput = null;
+    const units = forgeUnits();
+    if (units.length) {
+        const unit = units[Math.min(unitIndex, units.length - 1)];
+        openAccordion(unit);
+        imageInput = await waitForElement(forgeInputQuery, 1500).catch(() => null);
+        if (!imageInput && genTab === "img2img") {
+            // On img2img the unit reuses the img2img image until "Upload independent control
+            // image" is ticked; tick it so the unit's own canvas is shown.
+            const independent = gradioApp().querySelector(
+                `#${genTab}_controlnet_ControlNet-${unitIndex}_controlnet_same_img2img_checkbox input[type=checkbox]`);
+            if (independent && !independent.checked) independent.click();
+        }
+        if (!imageInput) imageInput = await waitForElement(forgeInputQuery);
+    } else {
+        const tabs = a1111Tabs();
+        if (tabs.length > 1 && tabs[unitIndex]) tabs[unitIndex].click();
+        // HACK: multiplying the index by 2 to match the proper input on the newest ControlNet
+        // extension was determined empirically and will likely break in the future (as all other
+        // DOM-based addressing tends to)
+        imageInput = await waitForElement(() =>
+            accordion.querySelectorAll("input[type='file']")[unitIndex * 2]
+            || accordion.querySelector("input[type='file']"));
     }
-    );
+    setImageOnInput(imageInput, file);
 }
 
 // Gradio's image widgets are inputs. To set the image in one, we set the image on the input and
@@ -313,9 +425,17 @@ function getPhotopeaScriptString(func) {
 // Posts a message and receives back a promise that will eventually return a 2-element array. One of
 // them will be Photopea's "done" message, and the other the actual payload.
 async function postMessageToPhotopea(message) {
+    if (!photopeaWindow || !photopeaIframe || !photopeaIframe.isConnected) {
+        const iframe = gradioApp().getElementById(PHOTOPEA_IFRAME_ID);
+        if (!iframe) throw new Error("[Photopea] The Photopea iframe is not mounted");
+        photopeaIframe = iframe;
+        photopeaWindow = iframe.contentWindow;
+    }
     var request = new Promise(function (resolve, reject) {
         var responses = [];
         var photopeaMessageHandle = function (response) {
+            // Ignore messages from other frames (e.g. ControlNet's own Photopea editor).
+            if (response.source !== photopeaWindow) return;
             responses.push(response.data);
             // Photopea will first return the resulting data as a message to the parent window, then
             // another message saying "done". When we receive the latter, we fulfill the promise.
@@ -330,25 +450,6 @@ async function postMessageToPhotopea(message) {
     // Actually execute the request to Photopea.
     photopeaWindow.postMessage(message, "*");
     return await request;
-}
-
-// Returns a promise that will be resolved when the div passed in the parameter is modified.
-// This will happen when Gradio reconstructs the UI after, e.g., changing tabs.
-async function waitForWebUiUpdate(divToWatch) {
-    const promise = new Promise((resolve, reject) => {
-        // Options for the observer (which mutations to observe)
-        const mutationConfig = { attributes: true, childList: true, subtree: true };
-        // Callback for when mutation happened. Will simply invoke the passed `onDivUpdated` and
-        // stop observing.
-        const onMutationHappened = (mutationList, observer) => {
-            observer.disconnect();
-            resolve();
-        }
-        const observer = new MutationObserver(onMutationHappened);
-        observer.observe(divToWatch, mutationConfig);
-    });
-
-    return await promise;
 }
 
 // Gradio keeps changing how their DOM works, so we just use some heuristic here to find out

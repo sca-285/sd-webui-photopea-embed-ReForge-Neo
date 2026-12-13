@@ -46,6 +46,13 @@ You can also copy and paste the generated results normally into Photopea, and ha
 
 ## Changelog
 
+### 2026-12-13
+- Gradio 6 support (reForge, Forge Neo `gradio6` branch): new tab selectors (`[role=tablist]`, `tab_<id>-button`), waits for lazily mounted tabs and accordions, reads images out of Photopea before switching tabs.
+- `Send to Photopea` buttons are added whenever a gallery's button row mounts, no longer only after the Photopea tab loaded.
+- `Send to ControlNet` works with ControlNet Integrated (Forge / reForge / Forge Neo) units.
+- The `iFrame height` slider resizes the embed again.
+- Still works on Gradio 3.41 and 4.40.
+
 ### 2023-09-30
 - Fixes a bug that would not properly show ControlNet index dropdown
 - Fixes a bug where it would not be possible to send to different ControlNet units

@@ -10,6 +10,18 @@ PHOTOPEA_IFRAME_HEIGHT = 768
 PHOTOPEA_IFRAME_WIDTH = "100%"
 PHOTOPEA_IFRAME_LOADED_EVENT = "onPhotopeaLoaded"
 
+# Gradio 4+ renamed the `_js` event argument to `js`. reForge and Forge Neo shim `_js`, but pass the
+# native name so the extension does not depend on the shim.
+try:
+    _GRADIO_MAJOR = int(gr.__version__.split(".")[0])
+except Exception:
+    _GRADIO_MAJOR = 3
+JS_KWARG = "js" if _GRADIO_MAJOR >= 4 else "_js"
+
+
+def _js(code):
+    return {JS_KWARG: code}
+
 
 # Adds the "Photopea" tab to the WebUI
 def on_ui_tabs():
@@ -92,27 +104,27 @@ def on_ui_tabs():
             None,
             select_target_index,
             None,
-            _js="(i) => {getAndSendImageToWebUITab('txt2img', true, i)}",
+            **_js("(i) => {getAndSendImageToWebUITab('txt2img', true, i)}"),
         )
         send_extras.click(
             None,
             select_target_index,
             None,
-            _js="(i) => {getAndSendImageToWebUITab('extras', false, i)}",
+            **_js("(i) => {getAndSendImageToWebUITab('extras', false, i)}"),
         )
         send_i2i.click(
             None,
             select_target_index,
             None,
-            _js="(i) => {getAndSendImageToWebUITab('img2img', false, i)}",
+            **_js("(i) => {getAndSendImageToWebUITab('img2img', false, i)}"),
         )
         send_i2i_cn.click(
             None,
             select_target_index,
             None,
-            _js="(i) => {getAndSendImageToWebUITab('img2img', true, i)}",
+            **_js("(i) => {getAndSendImageToWebUITab('img2img', true, i)}"),
         )
-        send_selection_inpaint.click(fn=None, _js="sendImageWithMaskSelectionToWebUi")
+        send_selection_inpaint.click(fn=None, **_js("() => {sendImageWithMaskSelectionToWebUi()}"))
 
     return [(photopea_tab, "Photopea", "photopea_embed")]
 
